@@ -1,0 +1,43 @@
+{
+  "name": "sunodown-desktop",
+  "productName": "SunoDown",
+  "version": "1.0.0",
+  "description": "SunoDown as a macOS desktop app: download public Suno playlists as MP3 (WAV with your own Pro session).",
+  "main": "electron-main.js",
+  "private": true,
+  "scripts": {
+    "build:web": "vite build",
+    "start": "electron .",
+    "dist": "vite build && electron-builder --mac dmg --x64 --publish never"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.2.1",
+    "electron": "^28.3.3",
+    "electron-builder": "^24.13.3",
+    "jszip": "^3.10.1",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "vite": "^5.0.8"
+  },
+  "build": {
+    "appId": "com.sunodown.desktop",
+    "productName": "SunoDown",
+    "asar": false,
+    "directories": { "output": "dist-app", "buildResources": "build" },
+    "files": ["electron-main.js", "server.js", "dist/**/*", "package.json"],
+    "mac": {
+      "target": [{ "target": "dmg", "arch": ["x64"] }],
+      "category": "public.app-category.music",
+      "icon": "build/icon.png",
+      "identity": null,
+      "minimumSystemVersion": "10.15.0"
+    },
+    "dmg": {
+      "title": "SunoDown",
+      "artifactName": "SunoDown-${version}-x64.dmg"
+    }
+  }
+}
