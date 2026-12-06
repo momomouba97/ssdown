@@ -1,0 +1,64 @@
+name: Build macOS DMG
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build web UI (Vite)
+        run: npm run build:web
+
+      # Spotlight indexing keeps the mounted DMG "busy" and breaks hdiutil detach
+      - name: Disable Spotlight indexing
+        run: sudo mdutil -a -i off || true
+
+      - name: Build DMG (with retries + fallback)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          set +e
+          ok=0
+          for attempt in 1 2 3; do
+            echo "=== electron-builder attempt $attempt ==="
+            for d in $(hdiutil info | grep '^/dev/disk' | awk '{print $1}' | sed 's/s[0-9]*$//' | sort -u); do
+              hdiutil detach -force "$d" >/dev/null 2>&1 || true
+            done
+            rm -rf dist-app
+            sleep 5
+            npx electron-builder --mac dmg --x64 --publish never
+            if ls dist-app/*.dmg >/dev/null 2>&1; then ok=1; break; fi
+            echo "attempt $attempt failed"
+          done
+
+          if [ "$ok" -ne 1 ]; then
+            echo "=== Fallback: build .app then create DMG manually ==="
+            rm -rf dist-app
+            npx electron-builder --mac dir --x64 --publish never || exit 1
+            APP=$(ls -d dist-app/mac*/*.app | head -n 1)
+            echo "App bundle: $APP"
+            rm -rf stage && mkdir stage
+            cp -R "$APP" stage/
+            ln -s /Applications stage/Applications
+            VER=$(node -p "require('./package.json').version")
+            hdiutil create -volname "SunoDown" -srcfolder stage -ov -format UDZO "dist-app/SunoDown-${VER}-x64.dmg" || exit 1
+          fi
+
+          ls -la dist-app/*.dmg
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: SunoDown-DMG
+          path: dist-app/*.dmg
+          if-no-files-found: error
