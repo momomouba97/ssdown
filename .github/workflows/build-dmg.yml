@@ -4,66 +4,114 @@ name: Build macOS DMG
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: macos-15-intel
 
     steps:
+      # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Setup Node (NO CACHE - fixes missing package-lock.json)
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
 
+      # 3. Check project
       - name: Check project structure
         run: |
-          echo "=== Project root ==="
+          echo "================================"
+          echo "PROJECT STRUCTURE"
+          echo "================================"
+
           pwd
           ls -la
 
-          echo "=== Source files ==="
-          find . -maxdepth 3 -type f \
-            \( -name "*.jsx" -o -name "*.tsx" -o -name "index.html" \) \
-            -not -path "./node_modules/*" | sort
+          echo "================================"
+          echo "SOURCE FILES"
+          echo "================================"
 
+          find . -maxdepth 4 -type f \
+            -not -path "./node_modules/*" \
+            -not -path "./.git/*" | sort
+
+          echo "================================"
+          echo "CHECK PACKAGE"
+          echo "================================"
+
+          test -f package.json || {
+            echo "ERROR: package.json missing"
+            exit 1
+          }
+
+      # 4. Install dependencies
       - name: Install dependencies
-        run: npm install
+        run: npm install --no-audit --no-fund
 
-      - name: Verify Vite entry point
+      # 5. Verify Vite entry
+      - name: Verify Vite configuration
         run: |
-          echo "=== Checking index.html ==="
+          echo "Checking index.html..."
+
           test -f index.html || {
             echo "ERROR: index.html missing"
             exit 1
           }
 
-          echo "=== Checking React entry ==="
-          if [ ! -f src/main.jsx ]; then
-            echo "ERROR: src/main.jsx does not exist!"
-            echo "Available source files:"
-            find . -maxdepth 4 -type f \
-              -not -path "./node_modules/*" | sort
-            exit 1
+          echo "Checking React entry..."
+
+          if grep -q '/src/main.jsx' index.html; then
+            test -f src/main.jsx || {
+              echo "ERROR: index.html imports src/main.jsx but file is missing"
+              find src -maxdepth 3 -type f 2>/dev/null || true
+              exit 1
+            }
           fi
 
-      - name: Build web UI (Vite)
+          echo "Checking npm scripts..."
+
+          node -e "
+          const p = require('./package.json');
+          console.log(JSON.stringify(p.scripts, null, 2));
+          if (!p.scripts || !p.scripts['build:web']) {
+            console.error('ERROR: build:web script missing');
+            process.exit(1);
+          }
+          "
+
+      # 6. Build Vite
+      - name: Build web UI
         run: npm run build:web
 
+      # 7. Verify web build
       - name: Verify web build
         run: |
+          echo "Checking Vite output..."
+
           if [ ! -d dist ]; then
-            echo "ERROR: Vite dist folder missing"
+            echo "ERROR: dist folder not generated"
             exit 1
           fi
-          ls -la dist
 
+          ls -lah dist
+
+          if [ ! -f dist/index.html ]; then
+            echo "ERROR: dist/index.html missing"
+            exit 1
+          fi
+
+      # 8. Disable Spotlight
       - name: Disable Spotlight indexing
-        run: sudo mdutil -a -i off || true
+        run: |
+          sudo mdutil -a -i off || true
 
-      - name: Build DMG
+      # 9. Build DMG with retry
+      - name: Build macOS DMG
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
@@ -71,57 +119,90 @@ jobs:
 
           mkdir -p dist-app
 
-          for attempt in 1 2 3; do
-            echo "=== electron-builder attempt $attempt ==="
+          SUCCESS=0
+
+          for ATTEMPT in 1 2 3; do
+
+            echo "================================"
+            echo "DMG BUILD ATTEMPT $ATTEMPT"
+            echo "================================"
 
             rm -rf dist-app
+            mkdir -p dist-app
 
-            npx electron-builder --mac dmg --x64 --publish never && {
+            if npx electron-builder --mac dmg --x64 --publish never; then
+
               if ls dist-app/*.dmg >/dev/null 2>&1; then
-                echo "DMG successfully created"
+                SUCCESS=1
+                echo "DMG BUILD SUCCESS"
                 break
               fi
-            }
 
-            echo "Attempt $attempt failed"
-
-            if [ "$attempt" -eq 3 ]; then
-              echo "=== Fallback: build APP ==="
-
-              rm -rf dist-app
-
-              npx electron-builder --mac dir --x64 --publish never
-
-              APP=$(find dist-app -maxdepth 3 -name "*.app" -type d | head -n 1)
-
-              if [ -z "$APP" ]; then
-                echo "ERROR: APP bundle not found"
-                exit 1
-              fi
-
-              rm -rf stage
-              mkdir -p stage
-
-              cp -R "$APP" stage/
-              ln -s /Applications stage/Applications
-
-              VER=$(node -p "require('./package.json').version")
-
-              hdiutil create \
-                -volname "SunoDown" \
-                -srcfolder stage \
-                -ov \
-                -format UDZO \
-                "dist-app/SunoDown-${VER}-x64.dmg"
             fi
+
+            echo "Attempt $ATTEMPT failed"
+
+            sleep 5
+
           done
 
-          echo "=== Final DMG ==="
+          # 10. Manual fallback
+          if [ "$SUCCESS" -ne 1 ]; then
+
+            echo "================================"
+            echo "MANUAL DMG FALLBACK"
+            echo "================================"
+
+            rm -rf dist-app
+            mkdir -p dist-app
+
+            npx electron-builder --mac dir --x64 --publish never
+
+            APP=$(find dist-app -maxdepth 4 -type d -name "*.app" | head -n 1)
+
+            if [ -z "$APP" ]; then
+              echo "ERROR: APP bundle not found"
+              exit 1
+            fi
+
+            echo "APP: $APP"
+
+            rm -rf stage
+            mkdir -p stage
+
+            cp -R "$APP" stage/
+
+            ln -s /Applications stage/Applications
+
+            VERSION=$(node -p "require('./package.json').version")
+
+            hdiutil create \
+              -volname "SunoDown" \
+              -srcfolder stage \
+              -ov \
+              -format UDZO \
+              "dist-app/SunoDown-${VERSION}-x64.dmg"
+
+          fi
+
+          # 11. Verify final DMG
+          echo "================================"
+          echo "FINAL DMG"
+          echo "================================"
+
           ls -lh dist-app/*.dmg
 
+          DMG=$(find dist-app -maxdepth 1 -name "*.dmg" | head -n 1)
+
+          test -n "$DMG"
+
+          hdiutil verify "$DMG"
+
+      # 12. Upload artifact
       - name: Upload DMG
         uses: actions/upload-artifact@v4
         with:
-          name: SunoDown-DMG
+          name: SunoDown-macOS-Intel-DMG
           path: dist-app/*.dmg
           if-no-files-found: error
+          retention-days: 14
