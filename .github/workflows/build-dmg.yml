@@ -1,3 +1,4 @@
+
 name: Build macOS DMG
 
 on:
@@ -6,55 +7,117 @@ on:
 jobs:
   build:
     runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
+
+      - name: Check project structure
+        run: |
+          echo "=== Project root ==="
+          pwd
+          ls -la
+
+          echo "=== Source files ==="
+          find . -maxdepth 3 -type f \
+            \( -name "*.jsx" -o -name "*.tsx" -o -name "index.html" \) \
+            -not -path "./node_modules/*" | sort
 
       - name: Install dependencies
         run: npm install
 
+      - name: Verify Vite entry point
+        run: |
+          echo "=== Checking index.html ==="
+          test -f index.html || {
+            echo "ERROR: index.html missing"
+            exit 1
+          }
+
+          echo "=== Checking React entry ==="
+          if [ ! -f src/main.jsx ]; then
+            echo "ERROR: src/main.jsx does not exist!"
+            echo "Available source files:"
+            find . -maxdepth 4 -type f \
+              -not -path "./node_modules/*" | sort
+            exit 1
+          fi
+
       - name: Build web UI (Vite)
         run: npm run build:web
 
-      # Spotlight indexing keeps the mounted DMG "busy" and breaks hdiutil detach
+      - name: Verify web build
+        run: |
+          if [ ! -d dist ]; then
+            echo "ERROR: Vite dist folder missing"
+            exit 1
+          fi
+          ls -la dist
+
       - name: Disable Spotlight indexing
         run: sudo mdutil -a -i off || true
 
-      - name: Build DMG (with retries + fallback)
+      - name: Build DMG
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
-          set +e
-          ok=0
+          set -e
+
+          mkdir -p dist-app
+
           for attempt in 1 2 3; do
             echo "=== electron-builder attempt $attempt ==="
-            for d in $(hdiutil info | grep '^/dev/disk' | awk '{print $1}' | sed 's/s[0-9]*$//' | sort -u); do
-              hdiutil detach -force "$d" >/dev/null 2>&1 || true
-            done
+
             rm -rf dist-app
-            sleep 5
-            npx electron-builder --mac dmg --x64 --publish never
-            if ls dist-app/*.dmg >/dev/null 2>&1; then ok=1; break; fi
-            echo "attempt $attempt failed"
+
+            npx electron-builder --mac dmg --x64 --publish never && {
+              if ls dist-app/*.dmg >/dev/null 2>&1; then
+                echo "DMG successfully created"
+                break
+              fi
+            }
+
+            echo "Attempt $attempt failed"
+
+            if [ "$attempt" -eq 3 ]; then
+              echo "=== Fallback: build APP ==="
+
+              rm -rf dist-app
+
+              npx electron-builder --mac dir --x64 --publish never
+
+              APP=$(find dist-app -maxdepth 3 -name "*.app" -type d | head -n 1)
+
+              if [ -z "$APP" ]; then
+                echo "ERROR: APP bundle not found"
+                exit 1
+              fi
+
+              rm -rf stage
+              mkdir -p stage
+
+              cp -R "$APP" stage/
+              ln -s /Applications stage/Applications
+
+              VER=$(node -p "require('./package.json').version")
+
+              hdiutil create \
+                -volname "SunoDown" \
+                -srcfolder stage \
+                -ov \
+                -format UDZO \
+                "dist-app/SunoDown-${VER}-x64.dmg"
+            fi
           done
 
-          if [ "$ok" -ne 1 ]; then
-            echo "=== Fallback: build .app then create DMG manually ==="
-            rm -rf dist-app
-            npx electron-builder --mac dir --x64 --publish never || exit 1
-            APP=$(ls -d dist-app/mac*/*.app | head -n 1)
-            echo "App bundle: $APP"
-            rm -rf stage && mkdir stage
-            cp -R "$APP" stage/
-            ln -s /Applications stage/Applications
-            VER=$(node -p "require('./package.json').version")
-            hdiutil create -volname "SunoDown" -srcfolder stage -ov -format UDZO "dist-app/SunoDown-${VER}-x64.dmg" || exit 1
-          fi
-
-          ls -la dist-app/*.dmg
+          echo "=== Final DMG ==="
+          ls -lh dist-app/*.dmg
 
       - name: Upload DMG
         uses: actions/upload-artifact@v4
